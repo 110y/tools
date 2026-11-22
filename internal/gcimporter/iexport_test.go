@@ -28,10 +28,33 @@ import (
 	"golang.org/x/tools/internal/testenv"
 )
 
+// TODO(adonovan): add a compatibility test for deep export data.
+//
+// Today's tests encode with the current encoder at an old version
+// number and then decode, so they check only that the encoder and
+// decoder agree, not that the decoder can read bytes written by a
+// past encoder. A change to a shared code path could alter old-version
+// output without any test failing.
+//
+// Instead, check in testdata/iexport/vN.i, the deep export data of a
+// reference package, written by the encoder as of the time version
+// N was current. Each file is generated once, when its version
+// becomes current (e.g. by an -update flag that refuses to overwrite
+// existing files), and is never regenerated. The test decodes each
+// file and compares the result against the reference package
+// type-checked from source (objects, types, and positions, to the
+// fidelity of each version). It should also assert that each version
+// accepted by the decoder has a file, and the file for version N
+// should be deleted when the decoder drops support for N.
+//
+// Once this exists, the encoder need no longer support old versions.
+// Shallow export data needs no such test: it has no compatibility
+// guarantee.
 func iexport(fset *token.FileSet, version int, pkg *types.Package) ([]byte, error) {
 	var buf bytes.Buffer
+	buf.WriteByte('i') // indexed format tag
 	const shallow = false
-	if err := gcimporter.IExportCommon(&buf, fset, shallow, version, []*types.Package{pkg}, nil); err != nil {
+	if err := gcimporter.IExportCommon(&buf, fset, shallow, version, pkg); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -144,9 +167,9 @@ type UnknownType undefined
 func testPkgData(t *testing.T, fset *token.FileSet, version int, pkg *types.Package, exportdata []byte) *types.Package {
 	imports := make(map[string]*types.Package)
 	fset2 := token.NewFileSet()
-	pkg2, err := gcimporter.IImportData(fset2, imports, exportdata, pkg.Path())
+	pkg2, err := gcimporter.Decode(fset2, pkg.Path(), exportdata, gcimporter.PackagesFromMap(imports), gcimporter.DecodeOptions{})
 	if err != nil {
-		t.Errorf("IImportData(%s): %v", pkg.Path(), err)
+		t.Errorf("Decode(%s): %v", pkg.Path(), err)
 	}
 
 	testPkg(t, fset, version, pkg, fset2, pkg2)
@@ -210,9 +233,9 @@ func TestIExportData_long(t *testing.T) {
 	// import
 	imports := make(map[string]*types.Package)
 	fset2 := token.NewFileSet()
-	pkg2, err := gcimporter.IImportData(fset2, imports, exportdata, pkg.Path())
+	pkg2, err := gcimporter.Decode(fset2, pkg.Path(), exportdata, gcimporter.PackagesFromMap(imports), gcimporter.DecodeOptions{})
 	if err != nil {
-		t.Fatalf("IImportData(%s): %v", pkg.Path(), err)
+		t.Fatalf("Decode(%s): %v", pkg.Path(), err)
 	}
 
 	// compare
@@ -244,8 +267,9 @@ func TestIExportData_typealiases(t *testing.T) {
 	checkPkg(t, pkg1, "export")
 
 	// export
-	// use a nil fileset here to confirm that it doesn't panic
-	exportdata, err := iexport(nil, gcimporter.IExportVersion, pkg1)
+	// Use an empty FileSet here (as gcexportdata.Write does for a nil
+	// one) to confirm that positions not in the FileSet don't panic.
+	exportdata, err := iexport(token.NewFileSet(), gcimporter.IExportVersion, pkg1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -253,9 +277,9 @@ func TestIExportData_typealiases(t *testing.T) {
 	// import
 	imports := make(map[string]*types.Package)
 	fset2 := token.NewFileSet()
-	pkg2, err := gcimporter.IImportData(fset2, imports, exportdata, pkg1.Path())
+	pkg2, err := gcimporter.Decode(fset2, pkg1.Path(), exportdata, gcimporter.PackagesFromMap(imports), gcimporter.DecodeOptions{})
 	if err != nil {
-		t.Fatalf("IImportData(%s): %v", pkg1.Path(), err)
+		t.Fatalf("Decode(%s): %v", pkg1.Path(), err)
 	}
 	checkPkg(t, pkg2, "import")
 }
@@ -389,7 +413,7 @@ func TestUnexportedStructFields(t *testing.T) {
 				if !ok {
 					return nil, fmt.Errorf("missing export data for %s", path)
 				}
-				return gcimporter.IImportData(fset, packages, data, path)
+				return gcimporter.Decode(fset, path, data, gcimporter.PackagesFromMap(packages), gcimporter.DecodeOptions{})
 			}),
 		}
 		pkg := types.NewPackage(path, syntax.Name.Name)
@@ -397,11 +421,11 @@ func TestUnexportedStructFields(t *testing.T) {
 		if err := check.Files([]*ast.File{syntax}); err != nil {
 			t.Fatal(err)
 		}
-		var out bytes.Buffer
-		if err := gcimporter.IExportData(&out, fset, pkg); err != nil {
+		data, err := gcimporter.Encode(fset, pkg, gcimporter.EncodeOptions{})
+		if err != nil {
 			t.Fatal(err)
 		}
-		export[path] = out.Bytes()
+		export[path] = data
 	}
 
 	// Historically this led to a spurious error:
@@ -416,7 +440,7 @@ type importerFunc func(path string) (*types.Package, error)
 
 func (f importerFunc) Import(path string) (*types.Package, error) { return f(path) }
 
-// TestIExportDataTypeParameterizedAliases tests IExportData
+// TestIExportDataTypeParameterizedAliases tests Encode
 // on both declarations and uses of type parameterized aliases.
 func TestIExportDataTypeParameterizedAliases(t *testing.T) {
 	testenv.NeedsGo1Point(t, 23)
@@ -427,7 +451,7 @@ func TestIExportDataTypeParameterizedAliases(t *testing.T) {
 
 	// High level steps:
 	// * parse  and typecheck
-	// * export the data for the importer (via IExportData),
+	// * export the data for the importer (via Encode),
 	// * import the data (via either x/tools or GOROOT's gcimporter), and
 	// * check the imported types.
 
@@ -453,7 +477,7 @@ type Chained = C[Named] // B[Named, A[Named]] = B[Named, *Named] = []*Named
 		t.Fatal(err)
 	}
 
-	// Read the result of IExportData through x/tools/internal/gcimporter.IImportData.
+	// Read the result of Encode through x/tools/internal/gcimporter.Decode.
 	// export
 	exportdata, err := iexport(fset1, gcimporter.IExportVersion, pkg1)
 	if err != nil {
@@ -463,9 +487,9 @@ type Chained = C[Named] // B[Named, A[Named]] = B[Named, *Named] = []*Named
 	// import
 	imports := make(map[string]*types.Package)
 	fset2 := token.NewFileSet()
-	pkg2, err := gcimporter.IImportData(fset2, imports, exportdata, pkg1.Path())
+	pkg2, err := gcimporter.Decode(fset2, pkg1.Path(), exportdata, gcimporter.PackagesFromMap(imports), gcimporter.DecodeOptions{})
 	if err != nil {
-		t.Fatalf("IImportData(%s): %v", pkg1.Path(), err)
+		t.Fatalf("Decode(%s): %v", pkg1.Path(), err)
 	}
 
 	pkg := pkg2
@@ -526,8 +550,8 @@ const C3 Generic[struct{}] = 3
 
 	imports := make(map[string]*types.Package)
 	fset2 := token.NewFileSet()
-	if _, err := gcimporter.IImportData(fset2, imports, data, pkg.Path()); err != nil {
-		t.Fatalf("IImportData: %v", err)
+	if _, err := gcimporter.Decode(fset2, pkg.Path(), data, gcimporter.PackagesFromMap(imports), gcimporter.DecodeOptions{}); err != nil {
+		t.Fatalf("Decode: %v", err)
 	}
 }
 
@@ -570,9 +594,9 @@ const (
 	if err != nil {
 		t.Fatalf("iexport: %v", err)
 	}
-	pkg2, err := gcimporter.IImportData(token.NewFileSet(), make(map[string]*types.Package), data, pkg.Path())
+	pkg2, err := gcimporter.Decode(token.NewFileSet(), pkg.Path(), data, gcimporter.PackagesFromMap(make(map[string]*types.Package)), gcimporter.DecodeOptions{})
 	if err != nil {
-		t.Fatalf("IImportData: %v", err)
+		t.Fatalf("Decode: %v", err)
 	}
 
 	for _, name := range pkg.Scope().Names() {

@@ -19,8 +19,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-
-	"golang.org/x/tools/go/types/objectpath"
 	// This package is dependency-restricted; see x/tools/go/gcexportdata.TestDeps.
 )
 
@@ -39,15 +37,17 @@ func (r *intReader) uint64() uint64 {
 
 // Keep this in sync with constants in iexport.go.
 const (
-	iexportVersionGo1_11         = 0
-	iexportVersionPosCol         = 1
-	iexportVersionGo1_18         = 2
-	iexportVersionGenerics       = 2
+	iexportVersionGo1_11   = 0
+	iexportVersionPosCol   = 1
+	iexportVersionGo1_18   = 2
+	iexportVersionGenerics = 2
+	// TODO(adonovan): reject versions older than this.
 	iexportVersionGenericMethods = 3
 	iexportVersionRationalFloats = 4 // allow float constants to be represented as multiprecision rationals
-	iexportVersion               = iexportVersionRationalFloats
+	iexportVersionShallowFlag    = 5 // header records deep/shallow mode
+	iexportVersion               = iexportVersionShallowFlag
 
-	iexportVersionCurrent = 4
+	iexportVersionCurrent = 5
 )
 
 type ident struct {
@@ -86,6 +86,7 @@ const (
 	instanceType
 	unionType
 	aliasType
+	externalType // shallow mode only
 )
 
 // Object tags
@@ -101,58 +102,9 @@ const (
 	genericTypeTag  = 'U'
 )
 
-// IImportData imports a package from the serialized package data
-// and returns 0 and a reference to the package.
-// If the export data version is not recognized or the format is otherwise
-// compromised, an error is returned.
-func IImportData(fset *token.FileSet, imports map[string]*types.Package, data []byte, path string) (*types.Package, error) {
-	pkgs, err := iimportCommon(fset, GetPackagesFromMap(imports), data, path, false, nil)
-	if err != nil {
-		return nil, err
-	}
-	return pkgs[0], nil
-}
-
-// A GetPackagesFunc function obtains the non-nil symbols for a set of
-// packages, creating and recursively importing them as needed. An
-// implementation should store each package symbol is in the Pkg
-// field of the items array.
-//
-// Any error causes importing to fail. This can be used to quickly read
-// the import manifest of an export data file without fully decoding it.
-type GetPackagesFunc = func(items []GetPackagesItem) error
-
-// A GetPackagesItem is a request from the importer for the package
-// symbol of the specified name and path.
-type GetPackagesItem struct {
-	Name, Path string
-	Pkg        *types.Package // to be filled in by GetPackagesFunc call
-
-	// private importer state
-	pathOffset uint64
-	nameIndex  map[string]uint64
-}
-
-// GetPackagesFromMap returns a GetPackagesFunc that retrieves
-// packages from the given map of package path to package.
-//
-// The returned function may mutate m: each requested package that is not
-// found is created with types.NewPackage and inserted into m.
-func GetPackagesFromMap(m map[string]*types.Package) GetPackagesFunc {
-	return func(items []GetPackagesItem) error {
-		for i, item := range items {
-			pkg, ok := m[item.Path]
-			if !ok {
-				pkg = types.NewPackage(item.Path, item.Name)
-				m[item.Path] = pkg
-			}
-			items[i].Pkg = pkg
-		}
-		return nil
-	}
-}
-
-func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte, path string, shallow bool, reportf ReportFunc) (pkgs []*types.Package, err error) {
+// iimportCommon decodes export data (without the leading 'i' tag byte).
+// See [Decode] for the contract of getPackages.
+func iimportCommon(fset *token.FileSet, getPackages func([]PackageRef) ([]*types.Package, error), data []byte, path string) (_ *types.Package, err error) {
 	const currentVersion = iexportVersionCurrent
 	version := int64(-1)
 	if !debug {
@@ -171,16 +123,18 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 
 	version = int64(r.uint64())
 	switch version {
-	case iexportVersionRationalFloats, iexportVersionGenericMethods, iexportVersionGo1_18, iexportVersionPosCol, iexportVersionGo1_11:
+	case iexportVersionShallowFlag, iexportVersionRationalFloats, iexportVersionGenericMethods, iexportVersionGo1_18, iexportVersionPosCol, iexportVersionGo1_11:
 		// known version
 	default:
 		// unknown version
-		if version > iexportVersionRationalFloats {
+		if version > iexportVersionShallowFlag {
 			errorf("unstable iexport format version %d, just rebuild compiler and std library", version)
 		} else {
 			errorf("unknown iexport format version %d", version)
 		}
 	}
+
+	shallow := version >= iexportVersionShallowFlag && r.uint64() != 0
 
 	sLen := int64(r.uint64())
 	var fLen int64
@@ -205,7 +159,6 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 		version: int(version),
 		ipath:   path,
 		shallow: shallow,
-		reportf: reportf,
 
 		stringData:  stringData,
 		stringCache: make(map[uint64]string),
@@ -233,9 +186,13 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 	}
 
 	// Gather the relevant packages from the manifest.
-	items := make([]GetPackagesItem, r.uint64())
-	uniquePkgPaths := make(map[string]bool)
-	for i := range items {
+	n := r.uint64()
+	var (
+		refs        = make([]PackageRef, n)
+		pathOffsets = make([]uint64, n)
+		nameIndexes = make([]map[string]uint64, n)
+	)
+	for i := range refs {
 		pkgPathOff := r.uint64()
 		pkgPath := p.stringAt(pkgPathOff)
 		pkgName := p.stringAt(r.uint64())
@@ -244,9 +201,8 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 		if pkgPath == "" {
 			pkgPath = path
 		}
-		items[i].Name = pkgName
-		items[i].Path = pkgPath
-		items[i].pathOffset = pkgPathOff
+		refs[i] = PackageRef{Path: pkgPath, Name: pkgName}
+		pathOffsets[i] = pkgPathOff
 
 		// Read index for package.
 		nameIndex := make(map[string]uint64)
@@ -258,42 +214,38 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 			nameIndex[name] = r.uint64()
 		}
 
-		items[i].nameIndex = nameIndex
-
-		uniquePkgPaths[pkgPath] = true
-	}
-	// Debugging #63822; hypothesis: there are duplicate PkgPaths.
-	if len(uniquePkgPaths) != len(items) {
-		reportf("found duplicate PkgPaths while reading export data manifest: %v", items)
+		nameIndexes[i] = nameIndex
 	}
 
 	// Request packages all at once from the client,
 	// enabling a parallel implementation.
-	if err := getPackages(items); err != nil {
+	pkgList, err := getPackages(refs)
+	if err != nil {
 		return nil, err // don't wrap this error
+	}
+	if len(pkgList) != len(refs) {
+		errorf("internal error: getPackages returned %d packages, want %d", len(pkgList), len(refs))
 	}
 
 	// Check the results and complete the index.
-	pkgList := make([]*types.Package, len(items))
-	for i, item := range items {
-		pkg := item.Pkg
+	for i, ref := range refs {
+		pkg := pkgList[i]
 		if pkg == nil {
-			errorf("internal error: getPackages returned nil package for %q", item.Path)
-		} else if pkg.Path() != item.Path {
-			errorf("internal error: getPackages returned wrong path %q, want %q", pkg.Path(), item.Path)
-		} else if pkg.Name() != item.Name {
-			errorf("internal error: getPackages returned wrong name %s for package %q, want %s", pkg.Name(), item.Path, item.Name)
+			errorf("internal error: getPackages returned nil package for %q", ref.Path)
+		} else if pkg.Path() != ref.Path {
+			errorf("internal error: getPackages returned wrong path %q, want %q", pkg.Path(), ref.Path)
+		} else if pkg.Name() != ref.Name {
+			errorf("internal error: getPackages returned wrong name %s for package %q, want %s", pkg.Name(), ref.Path, ref.Name)
 		}
-		p.pkgCache[item.pathOffset] = pkg
-		p.pkgIndex[pkg] = item.nameIndex
-		pkgList[i] = pkg
+		p.pkgCache[pathOffsets[i]] = pkg
+		p.pkgIndex[pkg] = nameIndexes[i]
 	}
 
 	if len(pkgList) == 0 {
 		errorf("no packages found for %s", path)
 		panic("unreachable")
 	}
-	pkgs = pkgList[:1]
+	pkgs := pkgList[:1]
 
 	// record all referenced packages as imports
 	list := slices.Clone(pkgList[1:])
@@ -338,7 +290,7 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 		}
 	}
 
-	return pkgs, nil
+	return pkgs[0], nil
 }
 
 type setConstraintArgs struct {
@@ -351,7 +303,6 @@ type iimporter struct {
 	ipath   string
 
 	shallow bool
-	reportf ReportFunc // if non-nil, used to report bugs
 
 	stringData  []byte
 	stringCache map[uint64]string
@@ -839,12 +790,12 @@ func (r *importReader) qualifiedIdent() (*types.Package, string) {
 func (r *importReader) pos() token.Pos {
 	if r.p.shallow {
 		// precise offsets are encoded only in shallow mode
-		return r.posv2()
+		return r.posV2()
 	}
 	if r.p.version >= iexportVersionPosCol {
-		r.posv1()
+		r.posV1()
 	} else {
-		r.posv0()
+		r.posV0()
 	}
 
 	if r.prevFile == "" && r.prevLine == 0 && r.prevColumn == 0 {
@@ -853,7 +804,7 @@ func (r *importReader) pos() token.Pos {
 	return r.p.fake.pos(r.prevFile, int(r.prevLine), int(r.prevColumn))
 }
 
-func (r *importReader) posv0() {
+func (r *importReader) posV0() {
 	delta := r.int64()
 	if delta != deltaNewFile {
 		r.prevLine += delta
@@ -865,7 +816,7 @@ func (r *importReader) posv0() {
 	}
 }
 
-func (r *importReader) posv1() {
+func (r *importReader) posV1() {
 	delta := r.int64()
 	r.prevColumn += delta >> 1
 	if delta&1 != 0 {
@@ -877,7 +828,7 @@ func (r *importReader) posv1() {
 	}
 }
 
-func (r *importReader) posv2() token.Pos {
+func (r *importReader) posV2() token.Pos {
 	file := r.uint64()
 	if file == 0 {
 		return token.NoPos
@@ -939,28 +890,16 @@ func (r *importReader) doType(base *types.Named) (res types.Type) {
 		fields := make([]*types.Var, r.uint64())
 		tags := make([]string, len(fields))
 		for i := range fields {
-			var field *types.Var
-			if r.p.shallow {
-				field, _ = r.objectPathObject().(*types.Var)
-			}
-
 			fpos := r.pos()
 			fname := r.ident()
 			ftyp := r.typ()
 			emb := r.bool()
 			tag := r.string()
 
-			// Either this is not a shallow import, the field is local, or the
-			// encoded objectPath failed to produce an object (a bug).
-			//
-			// Even in this last, buggy case, fall back on creating a new field. As
-			// discussed in iexport.go, this is not correct, but mostly works and is
-			// preferable to failing (for now at least).
-			if field == nil {
-				field = types.NewField(fpos, fieldPkg, fname, ftyp, emb)
-			}
-
-			fields[i] = field
+			// TODO(golang/go#61674): fields of instances of literals of
+			// other packages should preserve identity (or Origin); see
+			// exportWriter.externalLiteral.
+			fields[i] = types.NewField(fpos, fieldPkg, fname, ftyp, emb)
 			tags[i] = tag
 		}
 		return types.NewStruct(fields, tags)
@@ -976,11 +915,6 @@ func (r *importReader) doType(base *types.Named) (res types.Type) {
 
 		methods := make([]*types.Func, r.uint64())
 		for i := range methods {
-			var method *types.Func
-			if r.p.shallow {
-				method, _ = r.objectPathObject().(*types.Func)
-			}
-
 			mpos := r.pos()
 			mname := r.ident()
 
@@ -993,10 +927,8 @@ func (r *importReader) doType(base *types.Named) (res types.Type) {
 			}
 			msig := r.signature(methodPkg, recv, nil, nil)
 
-			if method == nil {
-				method = types.NewFunc(mpos, methodPkg, mname, msig)
-			}
-			methods[i] = method
+			// TODO(golang/go#61674): as for struct fields.
+			methods[i] = types.NewFunc(mpos, methodPkg, mname, msig)
 		}
 
 		typ := types.NewInterfaceType(methods, embeddeds)
@@ -1048,6 +980,18 @@ func (r *importReader) doType(base *types.Named) (res types.Type) {
 			terms[i] = types.NewTerm(r.bool(), r.typ())
 		}
 		return types.NewUnion(terms)
+
+	case externalType:
+		if !r.p.shallow {
+			errorf("unexpected external type in deep export data")
+		}
+		t := r.literalRef()
+		switch t.(type) {
+		case *types.Struct, *types.Interface:
+		default:
+			errorf("external type %v is not a struct or interface literal", t)
+		}
+		return t
 	}
 }
 
@@ -1055,24 +999,16 @@ func (r *importReader) kind() itag {
 	return itag(r.uint64())
 }
 
-// objectPathObject is the inverse of exportWriter.objectPath.
-//
-// In shallow mode, certain fields and methods may need to be looked up in an
-// imported package. See the doc for exportWriter.objectPath for a full
-// explanation.
-func (r *importReader) objectPathObject() types.Object {
-	objPath := objectpath.Path(r.string())
-	if objPath == "" {
-		return nil
-	}
+// literalRef decodes a reference to a struct or interface literal
+// of another package, written by [exportWriter.externalLiteral].
+func (r *importReader) literalRef() types.Type {
 	pkg := r.pkg()
-	obj, err := objectpath.Object(pkg, objPath)
-	if err != nil {
-		if r.p.reportf != nil {
-			r.p.reportf("failed to find object for objectPath %q: %v", objPath, err)
-		}
+	path := typePath{root: r.string()}
+	path.steps = make([]int, r.uint64())
+	for i := range path.steps {
+		path.steps[i] = int(r.uint64())
 	}
-	return obj
+	return resolveTypePath(pkg, path)
 }
 
 func (r *importReader) signature(paramPkg *types.Package, recv *types.Var, rparams []*types.TypeParam, tparams []*types.TypeParam) *types.Signature {

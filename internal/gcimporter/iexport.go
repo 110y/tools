@@ -15,8 +15,9 @@
 // The top-level data format is structured as:
 //
 //     Header struct {
-//         Tag        byte   // 'i'
+//         Tag        byte    // 'i' = "indexed" format
 //         Version    uvarint
+//         Shallow    bool    // since iexportVersionShallowFlag
 //         StringSize uvarint
 //         DataSize   uvarint
 //     }
@@ -37,7 +38,8 @@
 //
 //     Fingerprint [8]byte
 //
-// uvarint means a uint64 written out using uvarint encoding.
+// uvarint (or varint) means a uint64 (or int64) written out using
+// uvarint (or varint) encoding; bool means a uvarint 0 or 1.
 //
 // []T means a uvarint followed by that many T objects. In other
 // words:
@@ -114,7 +116,7 @@
 // (*exportWriter).value for details.
 //
 //
-// There are twelve kinds of type descriptors, distinguished by an itag:
+// There are several kinds of type descriptors, distinguished by an itag:
 //
 //     type DefinedType struct {
 //         Tag     itag // definedType
@@ -182,6 +184,19 @@
 //         }
 //     }
 //
+//     // Reference to a struct or interface literal of another
+//     // package (shallow mode only; see typepath.go).
+//     type ExternalType struct {
+//         Tag  itag // externalType
+//         Ref  LiteralRef
+//     }
+//
+//     type LiteralRef struct {
+//         PkgPath stringOff
+//         Root    stringOff // name of exported package-level object
+//         Steps   []uvarint // component indices; see typePath
+//     }
+//
 //     // Reference to a type param declaration
 //     type TypeParamType struct {
 //         Tag     itag // typeParamType
@@ -240,96 +255,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"golang.org/x/tools/go/types/objectpath"
 	// This package is dependency-restricted; see x/tools/go/gcexportdata.TestDeps.
 )
 
-// IExportShallow encodes "shallow" export data for the specified package.
-//
-// For types, we use "shallow" export data. Historically, the Go
-// compiler always produced a summary of the types for a given package
-// that included types from other packages that it indirectly
-// referenced: "deep" export data. This had the advantage that the
-// compiler (and analogous tools such as gopls) need only load one
-// file per direct import.  However, it meant that the files tended to
-// get larger based on the level of the package in the import
-// graph. For example, higher-level packages in the kubernetes module
-// have over 1MB of "deep" export data, even when they have almost no
-// content of their own, merely because they mention a major type that
-// references many others. In pathological cases the export data was
-// 300x larger than the source for a package due to this quadratic
-// growth.
-//
-// "Shallow" export data means that the serialized types describe only
-// a single package. If those types mention types from other packages,
-// the type checker may need to request additional packages beyond
-// just the direct imports. Type information for the entire transitive
-// closure of imports is provided (lazily) by the DAG.
-//
-// No promises are made about the encoding other than that it can be decoded by
-// the same version of IIExportShallow. If you plan to save export data in the
-// file system, be sure to include a cryptographic digest of the executable in
-// the key to avoid version skew.
-//
-// If the provided reportf func is non-nil, it is used for reporting
-// bugs (e.g. recovered panics) encountered during export, enabling us
-// to obtain via telemetry the stack that would otherwise be lost by
-// merely returning an error.
-func IExportShallow(fset *token.FileSet, pkg *types.Package, reportf ReportFunc) ([]byte, error) {
-	// In principle this operation can only fail if out.Write fails,
-	// but that's impossible for bytes.Buffer---and as a matter of
-	// fact iexportCommon doesn't even check for I/O errors.
-	// TODO(adonovan): handle I/O errors properly.
-	// TODO(adonovan): use byte slices throughout, avoiding copying.
-	const shallow = true
-	var out bytes.Buffer
-	err := iexportCommon(&out, fset, shallow, iexportVersion, []*types.Package{pkg}, reportf)
-	return out.Bytes(), err
-}
-
-// IImportShallow decodes "shallow" types.Package data encoded by
-// [IExportShallow] in the same executable. This function cannot import data
-// from cmd/compile or gcexportdata.Write.
-//
-// The importer calls getPackages to obtain package symbols for all
-// packages mentioned in the export data, including the one being
-// decoded.
-//
-// If the provided reportf func is non-nil, it will be used for reporting bugs
-// encountered during import.
-// TODO(rfindley): remove reportf when we are confident enough in the new
-// objectpath encoding.
-func IImportShallow(fset *token.FileSet, getPackages GetPackagesFunc, data []byte, path string, reportf ReportFunc) (*types.Package, error) {
-	const shallow = true
-	pkgs, err := iimportCommon(fset, getPackages, data, path, shallow, reportf)
-	if err != nil {
-		return nil, err
-	}
-	return pkgs[0], nil
-}
-
-// ReportFunc is the type of a function used to report formatted bugs.
-type ReportFunc = func(string, ...any)
-
-// IExportData writes indexed export data for pkg to out.
-//
-// If no file set is provided, position info will be missing.
-// The package path of the top-level package will not be recorded,
-// so that calls to IImportData can override with a provided package path.
-func IExportData(out io.Writer, fset *token.FileSet, pkg *types.Package) error {
-	const shallow = false
-	return iexportCommon(out, fset, shallow, iexportVersion, []*types.Package{pkg}, nil)
-}
-
-func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int, pkgs []*types.Package, reportf ReportFunc) (err error) {
+// iexportCommon encodes export data (without the leading 'i' tag byte).
+// In principle this operation can only fail if out.Write fails,
+// but that's impossible for bytes.Buffer---and as a matter of
+// fact iexportCommon doesn't even check for I/O errors.
+// TODO(adonovan): handle I/O errors properly.
+func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int, pkg *types.Package) (err error) {
 	if !debug {
 		defer func() {
 			if e := recover(); e != nil {
-				// Report the stack via telemetry (see #71067).
-				if reportf != nil {
-					reportf("panic in exporter")
-				}
 				if ierr, ok := e.(internalError); ok {
 					// internalError usually means we exported a
 					// bad go/types data structure: a violation
@@ -352,7 +289,7 @@ func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int
 		declIndex:   map[types.Object]uint64{},
 		tparamNames: map[types.Object]string{},
 		typIndex:    map[types.Type]uint64{},
-		localpkg:    pkgs[0],
+		localpkg:    pkg,
 	}
 
 	for i, pt := range predeclared() {
@@ -363,12 +300,10 @@ func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int
 	}
 
 	// Initialize work queue with exported declarations.
-	for _, pkg := range pkgs {
-		scope := pkg.Scope()
-		for _, name := range scope.Names() {
-			if token.IsExported(name) {
-				p.pushDecl(scope.Lookup(name))
-			}
+	scope := pkg.Scope()
+	for _, name := range scope.Names() {
+		if token.IsExported(name) {
+			p.pushDecl(scope.Lookup(name))
 		}
 	}
 
@@ -397,6 +332,9 @@ func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int
 	// Assemble header.
 	var hdr intWriter
 	hdr.uint64(uint64(p.version))
+	if p.version >= iexportVersionShallowFlag {
+		hdr.bool(shallow)
+	}
 	hdr.uint64(uint64(p.strings.Len()))
 	if p.shallow {
 		hdr.uint64(uint64(files.Len()))
@@ -408,6 +346,9 @@ func iexportCommon(out io.Writer, fset *token.FileSet, shallow bool, version int
 	hdr.uint64(dataLen)
 
 	// Flush output.
+	if buf, ok := out.(*bytes.Buffer); ok {
+		buf.Grow(hdr.Len() + p.strings.Len() + files.Len() + p.data0.Len())
+	}
 	io.Copy(out, &hdr)
 	io.Copy(out, &p.strings)
 	if p.shallow {
@@ -535,9 +476,9 @@ type iexporter struct {
 	fset    *token.FileSet
 	version int
 
-	shallow    bool                // don't put types from other packages in the index
-	objEncoder *objectpath.Encoder // encodes objects from other packages in shallow mode; lazily allocated
-	localpkg   *types.Package
+	shallow     bool                                       // don't encode types from other packages; refer to them by name (or typePath)
+	typeIndexes map[*types.Package]map[types.Type]typePath // paths to literals of other packages in shallow mode; lazily populated
+	localpkg    *types.Package
 
 	// allPkgs tracks all packages that have been referenced by
 	// the export data, so we can ensure to include them in the
@@ -575,17 +516,6 @@ func (p *iexporter) trace(format string, args ...any) {
 		return
 	}
 	fmt.Printf(strings.Repeat("..", p.indent)+format+"\n", args...)
-}
-
-// objectpathEncoder returns the lazily allocated objectpath.Encoder to use
-// when encoding objects in other packages during shallow export.
-//
-// Using a shared Encoder amortizes some of cost of objectpath search.
-func (p *iexporter) objectpathEncoder() *objectpath.Encoder {
-	if p.objEncoder == nil {
-		p.objEncoder = new(objectpath.Encoder)
-	}
-	return p.objEncoder
 }
 
 // stringOff returns the offset of s within the string section.
@@ -842,11 +772,6 @@ func (w *exportWriter) posV2(pos token.Pos) {
 }
 
 func (w *exportWriter) posV1(pos token.Pos) {
-	if w.p.fset == nil {
-		w.int64(0)
-		return
-	}
-
 	p := w.p.fset.Position(pos)
 	file := p.Filename
 	line := int64(p.Line)
@@ -876,11 +801,6 @@ func (w *exportWriter) posV1(pos token.Pos) {
 }
 
 func (w *exportWriter) posV0(pos token.Pos) {
-	if w.p.fset == nil {
-		w.int64(0)
-		return
-	}
-
 	p := w.p.fset.Position(pos)
 	file := p.Filename
 	line := int64(p.Line)
@@ -1046,6 +966,12 @@ func (w *exportWriter) doTyp(t types.Type, pkg *types.Package) {
 		w.signature(t)
 
 	case *types.Struct:
+		// In shallow mode, a literal of another package is
+		// encoded as a reference to it (see typepath.go).
+		if w.p.shallow && w.externalLiteral(t) {
+			return
+		}
+
 		w.startType(structType)
 		n := t.NumFields()
 		// Even for struct{} we must emit some qualifying package, because that's
@@ -1076,9 +1002,6 @@ func (w *exportWriter) doTyp(t types.Type, pkg *types.Package) {
 
 		for i := range n {
 			f := t.Field(i)
-			if w.p.shallow {
-				w.objectPath(f)
-			}
 			w.pos(f.Pos())
 			w.string(f.Name()) // unexported fields implicitly qualified by prior setPkg
 			w.typ(f.Type(), fieldPkg)
@@ -1087,6 +1010,11 @@ func (w *exportWriter) doTyp(t types.Type, pkg *types.Package) {
 		}
 
 	case *types.Interface:
+		// (See comment for case *types.Struct.)
+		if w.p.shallow && w.externalLiteral(t) {
+			return
+		}
+
 		w.startType(interfaceType)
 		methodPkg := pkg
 		for i := range t.NumExplicitMethods() {
@@ -1110,16 +1038,10 @@ func (w *exportWriter) doTyp(t types.Type, pkg *types.Package) {
 			w.typ(ft, pkg)
 		}
 
-		// See comment for struct fields. In shallow mode we change the encoding
-		// for interface methods that are promoted from other packages.
-
 		n = t.NumExplicitMethods()
 		w.uint64(uint64(n))
 		for i := 0; i < n; i++ {
 			m := t.ExplicitMethod(i)
-			if w.p.shallow {
-				w.objectPath(m)
-			}
 			w.pos(m.Pos())
 			w.string(m.Name())
 			sig := m.Type().(*types.Signature)
@@ -1141,61 +1063,67 @@ func (w *exportWriter) doTyp(t types.Type, pkg *types.Package) {
 	}
 }
 
-// objectPath writes the package and objectPath to use to look up obj in a
-// different package, when encoding in "shallow" mode.
+// externalLiteral reports whether t, a struct or interface literal,
+// should be encoded in shallow mode as a reference to a literal of
+// another package, and if so, writes the reference.
 //
-// When doing a shallow import, the importer creates only the local package,
-// and requests package symbols for dependencies from the client.
-// However, certain types defined in the local package may hold objects defined
-// (perhaps deeply) within another package.
-//
-// For example, consider the following:
-//
-//	package a
-//	func F() chan * map[string] struct { X int }
-//
-//	package b
-//	import "a"
-//	var B = a.F()
-//
-// In this example, the type of b.B holds fields defined in package a.
-// In order to have the correct canonical objects for the field defined in the
-// type of B, they are encoded as objectPaths and later looked up in the
-// importer. The same problem applies to interface methods.
-func (w *exportWriter) objectPath(obj types.Object) {
-	if obj.Pkg() == nil || obj.Pkg() == w.p.localpkg {
-		// obj.Pkg() may be nil for the builtin error.Error.
-		// In this case, or if obj is declared in the local package, no need to
-		// encode.
-		w.string("")
-		return
+// If t has members (fields or explicit methods) declared in a package
+// other than the local one, and t is reachable from the API of that
+// package, externalLiteral writes a reference to it (see typepath.go),
+// so that the importer uses the canonical literal and members. It
+// reports an internal error if t cannot be reached: the importer will
+// create fresh member objects, which is a bug unless the package is
+// ill-typed.
+func (w *exportWriter) externalLiteral(t types.Type) bool {
+	p := w.p
+
+	// TODO(golang/go#61674): a literal created by instantiation (such
+	// as the underlying type of B in "type B a.A[int]") is not
+	// reachable from the API of a, so it is encoded in full, and the
+	// importer creates fresh member objects: even members that the
+	// instance shares with its origin, whose types do not depend on
+	// type parameters, lose their identity, and the fresh members do
+	// not record their origin. We plan to fix this once the real
+	// implementation of this codec lives in the standard library,
+	// where the importer can set Var.Origin and Func.Origin.
+	var pkg *types.Package // package of first member
+	for m := range literalMembers(t) {
+		if pkg == nil {
+			pkg = m.Pkg()
+			if pkg == nil || pkg == p.localpkg {
+				return false // local literal (or ill-typed)
+			}
+		}
+		if origin(m) != m {
+			return false // instance
+		}
 	}
-	objectPath, err := w.p.objectpathEncoder().For(obj)
-	if err != nil {
-		// Fall back to the empty string, which will cause the importer to create a
-		// new object, which matches earlier behavior. Creating a new object is
-		// sufficient for many purposes (such as type checking), but causes certain
-		// references algorithms to fail (golang/go#60819). However, we didn't
-		// notice this problem during months of gopls@v0.12.0 testing.
-		//
-		// TODO(golang/go#61674): this workaround is insufficient, as in the case
-		// where the field forwarded from an instantiated type that may not appear
-		// in the export data of the original package:
-		//
-		//  // package a
-		//  type A[P any] struct{ F P }
-		//
-		//  // package b
-		//  type B a.A[int]
-		//
-		// We need to update references algorithms not to depend on this
-		// de-duplication, at which point we may want to simply remove the
-		// workaround here.
-		w.string("")
-		return
+	if pkg == nil {
+		return false // no member objects whose identity must be preserved
 	}
-	w.string(string(objectPath))
-	w.pkg(obj.Pkg())
+
+	// Memoize each package's newTypeIndex traversal.
+	ix := p.typeIndexes[pkg]
+	if ix == nil {
+		ix = newTypeIndex(pkg)
+		if p.typeIndexes == nil {
+			p.typeIndexes = make(map[*types.Package]map[types.Type]typePath)
+		}
+		p.typeIndexes[pkg] = ix
+	}
+	path, ok := ix[t]
+	if !ok {
+		return false // e.g. literal created by instantiation (golang/go#61674)
+	}
+
+	w.startType(externalType)
+	w.pkg(pkg)
+	w.string(path.root)
+	w.uint64(uint64(len(path.steps)))
+	for _, i := range path.steps {
+		w.uint64(uint64(i))
+	}
+	return true
 }
 
 func (w *exportWriter) signature(sig *types.Signature) {
@@ -1547,6 +1475,14 @@ func (w *intWriter) uint64(x uint64) {
 	var buf [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(buf[:], x)
 	w.Write(buf[:n])
+}
+
+func (w *intWriter) bool(b bool) {
+	var x uint64
+	if b {
+		x = 1
+	}
+	w.uint64(x)
 }
 
 func assert(cond bool) {
