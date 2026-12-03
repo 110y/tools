@@ -6,16 +6,20 @@
 package govet
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"maps"
 	"path/filepath"
 
+	"golang.org/x/mod/modfile"
 	"golang.org/x/tools/gopls/internal/cache"
 	"golang.org/x/tools/gopls/internal/cache/metadata"
 	"golang.org/x/tools/gopls/internal/file"
 	"golang.org/x/tools/gopls/internal/protocol"
 	"golang.org/x/tools/gopls/internal/util/pathutil"
 	"golang.org/x/tools/gopls/internal/util/vetfile"
-	"golang.org/x/tools/internal/collection/set"
 	"golang.org/x/tools/internal/event"
 )
 
@@ -27,8 +31,8 @@ func Diagnostics(ctx context.Context, snapshot *cache.Snapshot, workspacePkgs []
 
 	// Collect candidate directories that may contain go.vet files relevant to
 	// workspace packages (package dirs and their ancestors up to the module
-	// root or GOROOT/src).
-	dirs := make(set.Set[string])
+	// root or GOROOT/src), along with each directory's import path.
+	dirPaths := make(map[string]string)
 
 	var gorootSrc string
 	if goroot := snapshot.View().Folder().Env.GOROOT; goroot != "" {
@@ -53,13 +57,11 @@ func Diagnostics(ctx context.Context, snapshot *cache.Snapshot, workspacePkgs []
 			modPath = mp.Module.Path
 		}
 		inGOROOT := mp.Module == nil && gorootSrc != "" && pathutil.InDir(gorootSrc, dir)
-		for dir := range vetfile.Dirs(dir, string(pkgPath), modPath, inGOROOT, gorootSrc) {
-			dirs.Insert(dir)
-		}
+		maps.Insert(dirPaths, vetfile.Dirs(dir, string(pkgPath), modPath, inGOROOT, gorootSrc))
 	}
 
 	files := make(map[protocol.DocumentURI]file.Handle)
-	for dir := range dirs {
+	for dir := range dirPaths {
 		uri := protocol.URIFromPath(filepath.Join(dir, vetfile.Name))
 		fh, err := snapshot.ReadFile(ctx, uri)
 		if err != nil {
@@ -72,6 +74,8 @@ func Diagnostics(ctx context.Context, snapshot *cache.Snapshot, workspacePkgs []
 	}
 
 	// Also include any open go.vet overlays.
+	// TODO(hxjiang): some open go.vet overlays belong to the workspace even
+	// without .go files beneath them; populate dirPaths for them as well.
 	for _, fh := range snapshot.Overlays() {
 		if snapshot.FileKind(fh) == file.Vet {
 			files[fh.URI()] = fh
@@ -80,7 +84,11 @@ func Diagnostics(ctx context.Context, snapshot *cache.Snapshot, workspacePkgs []
 
 	reports := make(map[protocol.DocumentURI][]*cache.Diagnostic, len(files))
 	for uri, fh := range files {
-		diags, err := diagnoseOne(ctx, snapshot, fh)
+		dir := uri.DirPath()
+		dirPath, inWorkspace := dirPaths[dir]
+		fromStd := gorootSrc != "" && pathutil.InDir(gorootSrc, dir)
+		isGOROOTSrc := gorootSrc != "" && dir == gorootSrc
+		diags, err := diagnoseOne(ctx, snapshot, fh, dirPath, inWorkspace, fromStd, isGOROOTSrc)
 		if err != nil {
 			return nil, err
 		}
@@ -89,12 +97,113 @@ func Diagnostics(ctx context.Context, snapshot *cache.Snapshot, workspacePkgs []
 	return reports, nil
 }
 
-func diagnoseOne(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle) ([]*cache.Diagnostic, error) {
+func diagnoseOne(ctx context.Context, snapshot *cache.Snapshot, fh file.Handle, dirPath string, inWorkspace, fromStd, allowGlobal bool) ([]*cache.Diagnostic, error) {
 	pv, err := snapshot.ParseVet(ctx, fh)
 	if err != nil {
 		return nil, err
 	}
-	// TODO: report path-dependent validation diagnostics (global scope,
-	// internal package visibility) and semantic diagnostics on referenced vars.
-	return pv.ParseErrors, nil
+	if len(pv.ParseErrors) > 0 {
+		return pv.ParseErrors, nil
+	}
+
+	var diags []*cache.Diagnostic
+	addDiag := func(start, end int, msg string) error {
+		rng, err := pv.Mapper.OffsetRange(start, end)
+		if err != nil {
+			return err
+		}
+		diags = append(diags, &cache.Diagnostic{
+			URI:      fh.URI(),
+			Range:    rng,
+			Severity: protocol.SeverityError,
+			Source:   cache.VetFileError,
+			Message:  msg,
+		})
+		return nil
+	}
+	for _, d := range pv.File.Decls {
+		scopeIdx := 1
+		if d.Syntax.InBlock {
+			scopeIdx = 0
+		}
+		if d.Scope == "global" && !allowGlobal {
+			start, end, err := tokenSpan(pv.Mapper.Content, d.Syntax, scopeIdx, scopeIdx+1)
+			if err != nil {
+				return nil, err
+			}
+			if err := addDiag(start, end, "enable global: the global scope is permitted only in GOROOT/src/go.vet"); err != nil {
+				return nil, err
+			}
+		}
+		if !inWorkspace {
+			continue // no known dirPath; skip workspace-dependent checks
+		}
+		if d.Name != "" {
+			continue // disable by analyzer name (resolved at runtime, no Go symbol)
+		}
+		refIdx := scopeIdx + 1
+		if !vetfile.Visible(dirPath, fromStd, d.Var.PkgPath) {
+			start, _, err := tokenSpan(pv.Mapper.Content, d.Syntax, refIdx, refIdx+1)
+			if err != nil {
+				return nil, err
+			}
+			if err := addDiag(start, start+len(d.Var.PkgPath), fmt.Sprintf("%s %s: use of internal package %s not allowed", d.Verb(), d.Ref(), d.Var.PkgPath)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// TODO(hxjiang): load external analyzer packages on demand when their
+		// module is required in go.mod.
+		mp, err := snapshot.NarrowestMetadataForPath(ctx, metadata.PackagePath(d.Var.PkgPath))
+		if err != nil {
+			if errors.Is(err, cache.ErrNoPackageMetadata) {
+				// TODO(hxjiang): report a diagnostic when the referenced
+				// package cannot be found once go.vet files are enabled by
+				// default (no longer behind GOEXPERIMENT=vetfiles).
+				continue
+			}
+			return nil, err
+		}
+		if mp.ForTest != "" {
+			continue // test-only package; skip silently
+		}
+		if mp.Name == "main" {
+			start, _, err := tokenSpan(pv.Mapper.Content, d.Syntax, refIdx, refIdx+1)
+			if err != nil {
+				return nil, err
+			}
+			if err := addDiag(start, start+len(d.Var.PkgPath), fmt.Sprintf("%s %s: package %s is a program, not an importable package", d.Verb(), d.Ref(), d.Var.PkgPath)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// TODO(hxjiang): check that the referenced variable exists in the
+		// package and has the expected analyzer or suite type.
+	}
+	return diags, nil
+}
+
+// tokenSpan returns the [start, end) byte offsets within content of tokens
+// [startTok, endTok) in line.
+// Precondition: 0 <= startTok < endTok <= len(line.Token).
+func tokenSpan(content []byte, line *modfile.Line, startTok, endTok int) (start, end int, err error) {
+	if !(0 <= startTok && startTok < endTok && endTok <= len(line.Token)) {
+		panic(fmt.Sprintf("tokenSpan: invalid range [%d:%d] (%d tokens)", startTok, endTok, len(line.Token)))
+	}
+	// TODO: make the eventual vetfile.ParseFile API record token
+	// positions accurately so we don't need to use tricks like this.
+	offset, lineEnd := line.Start.Byte, line.End.Byte
+	for i, tok := range line.Token[:endTok] {
+		rest := content[offset:lineEnd]
+		trimmed := bytes.TrimLeft(rest, " \t\r")
+		offset += len(rest) - len(trimmed)
+		if !bytes.HasPrefix(trimmed, []byte(tok)) {
+			return 0, 0, fmt.Errorf("token %q not found in line", tok)
+		}
+		if i == startTok {
+			start = offset
+		}
+		offset += len(tok)
+	}
+	return start, offset, nil
 }
