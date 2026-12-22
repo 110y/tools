@@ -26,6 +26,7 @@ import (
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/types/typeutil"
 	"golang.org/x/tools/internal/analysis/driverutil"
+	"golang.org/x/tools/internal/cursorutil"
 	"golang.org/x/tools/internal/diff"
 	"golang.org/x/tools/internal/expect"
 	"golang.org/x/tools/internal/refactor"
@@ -218,14 +219,13 @@ func doInlineNote(logf func(string, ...any), pkg *packages.Package, file *ast.Fi
 	var caller *inline.Caller
 	{
 		cur, _ := inspector.New([]*ast.File{file}).Root().FindByPos(startPos, endPos)
-		for curCall := range cur.Enclosing((*ast.CallExpr)(nil)) {
+		if _, curCall := cursorutil.FirstEnclosing[*ast.CallExpr](cur); curCall.Valid() {
 			caller = &inline.Caller{
 				Fset:  pkg.Fset,
 				Types: pkg.Types,
 				Info:  pkg.TypesInfo,
 				Call:  curCall,
 			}
-			break
 		}
 		if caller == nil {
 			return fmt.Errorf("no enclosing call")
@@ -2188,8 +2188,8 @@ func runTests(t *testing.T, tests []testcase) {
 
 			// Find first call to f() in caller file.
 			var curCall inspector.Cursor
-			for cur := range inspector.New([]*ast.File{callerFile}).Root().Preorder((*ast.CallExpr)(nil)) {
-				if id := typesinternal.UsedIdent(info, cur.Node().(*ast.CallExpr).Fun); id != nil && id.Name == funcName {
+			for call, cur := range cursorutil.PreorderFor[*ast.CallExpr](inspector.New([]*ast.File{callerFile}).Root()) {
+				if id := typesinternal.UsedIdent(info, call.Fun); id != nil && id.Name == funcName {
 					curCall = cur
 					break
 				}
